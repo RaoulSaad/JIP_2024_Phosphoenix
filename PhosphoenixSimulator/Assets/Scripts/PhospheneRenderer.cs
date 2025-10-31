@@ -1,5 +1,3 @@
-//#define MEASURE_TIMES //uncomment to measure times
-
 using System.Diagnostics;
 using System.IO;
 using UnityEngine;
@@ -10,11 +8,13 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Collections.Generic;
 
 using Debug = UnityEngine.Debug;
 using SysDebug = System.Diagnostics.Debug;
+
+using System.IO.MemoryMappedFiles;
+using UnityEngine.UI;
 
 public class PhospheneRenderer : MonoBehaviour
 {
@@ -25,10 +25,17 @@ public class PhospheneRenderer : MonoBehaviour
     private int cropWidthPixels;
     private int cropHeightPixels;
 
-    // variables for receiving data from the python script
-    private UdpClient udpClient;
-    private int port = 9003;
-    private byte[] frameDelimiter = System.Text.Encoding.ASCII.GetBytes("FRAME_DEL");
+
+    // === Shared memory (Python -> Unity) ===
+    private const int HeaderSize = 64;
+    private string outPath = Path.Combine(Path.GetTempPath(), "Phos_Shared_Out.bin");
+    private const int Magic = 0x50484F53; // "PHOS"
+
+    private MemoryMappedFile mmfIn;
+    private MemoryMappedViewAccessor accIn;
+
+    private ulong shmInDataSize;
+    private Thread shmInThread;
 
     // Variables for activating the Python script
     private Process pythonProcess;
@@ -39,34 +46,21 @@ public class PhospheneRenderer : MonoBehaviour
     public RenderTexture renderTexture; // Visible RenderTexture where phosphenes will be applied
     private Texture2D texture;          // Texture for storing phosphene images before applying them
     private byte[] receivedImageData;   // Variable to buffer incoming data
+    
+    public RawImage rawImage;
+    
+    private byte[] bufA, bufB;
+    private byte[] latest;                 // atomically swapped
+    private volatile bool countChange = false;
 
     // Flags
-    private bool UdpClientActive = false;
     private bool pythonActive = false;
-    private bool newImageAvailable = false;
-    private bool receivingImages = false;
     private bool kappenNu = false;
 
-#if MEASURE_TIMES
-    // Variables for recording computation times
-    private string filePathR2;
-    private string filePathRend;
-    private int measurementCounterR2 = 0;
-    private int measurementCounterRend = 0;
-    private const int maxMeasurements = 1000;
-#endif
-
+    
     void Start()
     {
         pythonDirPath = Application.streamingAssetsPath;
-
-#if MEASURE_TIMES
-        // Define the file path for storing measurements in the user's Documents folder
-        string documentsPath = System.Environment.GetFolderPath(System.Environment.SpecialFolder.MyDocuments);
-        filePathR2 = Path.Combine(documentsPath, "measurements_r2.json"); 
-        filePathRend = Path.Combine(documentsPath, "measurements_rend.json"); 
-        Debug.Log($"The timing files will be saved to: {filePathR2} and {filePathRend}");
-#endif
 
         // Remove Shutdown file to ensure python will keep running
         shutdownFilePath = $"{pythonDirPath}/shutdown.txt";
@@ -81,138 +75,102 @@ public class PhospheneRenderer : MonoBehaviour
         // resolulu
         cropWidthPixels = fovSelector.return_cropWidthPixels();
         cropHeightPixels = fovSelector.return_cropHeightPixels();
+        
+        
 
         // Initialize variables
-        texture = new Texture2D(cropWidthPixels, cropHeightPixels, TextureFormat.RGBA32, false);
-        receivedImageData = new byte[cropWidthPixels * cropHeightPixels * 4]; //correct resolulu * 4 channels
+        texture = new Texture2D(cropWidthPixels, cropHeightPixels, TextureFormat.Alpha8, false);
+        // receivedImageData = new byte[cropWidthPixels * cropHeightPixels]; //correct resolulu
+        rawImage.texture = texture;
+        
+        ulong dataSize = (ulong)(cropWidthPixels * cropHeightPixels);
+        long totalSize = HeaderSize + (long)(dataSize * 2);
 
-        // set color to white
-        for(int i = 0; i < cropWidthPixels * cropHeightPixels; i++)
+        mmfIn = MemoryMappedFile.CreateNew("Phos_Shared_Out", totalSize, MemoryMappedFileAccess.ReadWrite);
+        accIn = mmfIn.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        
+        // Frame reading variables
+        shmInDataSize = dataSize;
+        bufA = new byte[(int)shmInDataSize];
+        bufB = new byte[(int)shmInDataSize];
+        receivedImageData = bufA;
+        
+        
+        RunPythonScript();
+        // Thread.Sleep(6000);
+
+        try
         {
-            receivedImageData[i*4] = 255;
-            receivedImageData[i*4 + 1] = 255;
-            receivedImageData[i*4 + 2] = 255;
-            receivedImageData[i*4 + 3] = 255;
+            // 1) Wait until MAGIC appears (Python writes it when ready)
+            int tries = 0;
+            int magic = 0;
+            do
+            {
+                accIn.Read(0, out magic);
+                if (magic == Magic) break;
+                Thread.Sleep(5);
+                tries++;
+            } while (tries < 2000);
+
+            if (magic != Magic)
+            {
+                Debug.LogWarning("Phos IN header MAGIC not set by Python (timeout). Will keep waiting in loop.");
+            }
+
+            // 2) Read header fields (width, height, channels, data_size)
+            accIn.Read(4, out ushort w);
+            accIn.Read(6, out ushort h);
+            accIn.Read(8, out ushort ch);
+            accIn.Read(20, out ulong ds);
+
+            if (w > 0 && h > 0 && ch == 1 && ds == (ulong)(w * h * 1))
+            {
+                cropWidthPixels  = w;
+                cropHeightPixels = h;
+
+                shmInDataSize = ds;
+
+                // 3) Start background thread that polls the header and copies the active buffer
+                shmInThread = new Thread(ReadSharedInLoop) { IsBackground = true };
+                shmInThread.Start();
+
+                Debug.Log($"Shared memory IN ready (Python->Unity). w={w} h={h} ch={ch} bytes={ds}");
+            }
+            else
+            {
+                Debug.LogWarning($"Phos IN header unexpected. w={w} h={h} ch={ch} ds={ds}");
+            }
+
+            // Signal to the sender (FOVSelector) that Python transport is up
+            pythonActive = true;
+        }
+        catch (Exception e)
+        {
+            Debug.LogError("Shared memory IN init error: " + e.Message);
         }
 
-        // Make UDP port ready to receive phosphene data
-        udpClient = new UdpClient(port);
-        UdpClientActive = true;
-        Debug.Log("phosphene socket (in) working from Unity side");
-        
-        // Start the python script
-        RunPythonScript();
-        Thread.Sleep(3000);
-
-        // Flag to the sender that python is ready and active
-        pythonActive = true;
     }
-
     void Update()
     {
-        if (newImageAvailable)
+        
+        if (countChange)
         {
-#if MEASURE_TIMES
-            Stopwatch timer = new Stopwatch();
-            timer.Start();
-#endif
-            ApplyReceivedImage(); // This line of code is where the actual image is applied
-            newImageAvailable = false;
-#if MEASURE_TIMES
-            timer.Stop();
-            AppendMeasurementToJsonFile(timer.ElapsedMilliseconds, ref measurementCounterRend, filePathRend);
-#endif
-        }
-
-        if (UdpClientActive && fovSelector.is_sending_active() && !receivingImages)
-        {
-            receivingImages = true;
-            // Start background task for receiving image
-            Task.Run(() => ReceiveImageData());
-        }
-    }
-
-    // Background thread for receiving image data
-    private void ReceiveImageData()
-    {
-        IPEndPoint remoteEndPoint = new IPEndPoint(IPAddress.Any, port);
-
-        while (true)  // Continuously listen for UDP data
-        {   
-            if(kappenNu)
+            var frame = latest;
+            if (!ReferenceEquals(frame, null) && frame.Length == receivedImageData.Length)
             {
-                break;
+                receivedImageData = frame;
+                ApplyReceivedImage();
             }
-
-            // Buffer for the received grayscale image
-            byte[] receivedData = new byte[cropWidthPixels * cropHeightPixels];
-            int received = 0;
-            bool newFrameStarted = false;
-
-#if MEASURE_TIMES
-            bool started_recoring_times = false;
-            Stopwatch timer = new Stopwatch();
-#endif
-            // Continuously receive data until a full frame is reconstructed
-            while (received < receivedData.Length)
-            {
-                try
-                {
-                    byte[] packet = udpClient.Receive(ref remoteEndPoint);
-#if MEASURE_TIMES
-                    if(!started_recoring_times)
-                    {
-                        started_recoring_times = true;
-                        timer.Start();
-                    }
-#endif
-                    // Check for frame delimiter
-                    if (packet.Length == frameDelimiter.Length)
-                    { 
-                        if (CompareArrays(packet, frameDelimiter))
-                        {
-                            newFrameStarted = true;
-                            received = 0;  // Start receiving a new frame
-                            continue; // do not copy frame delimiter into data!
-                        }
-                    }
-
-                    if (newFrameStarted)
-                    {
-                        int bytesToCopy = Math.Min(packet.Length, receivedData.Length - received);
-                        
-                        // Copy packet data into the frame buffer
-                        Array.Copy(packet, 0, receivedData, received, bytesToCopy);
-                        received += bytesToCopy;
-                    }
-                }
-                catch (SocketException ex)
-                {
-                    Debug.LogError("Error receiving UDP data: " + ex.Message);
-                }
-            }
-
-            // Store the received frame in the shared buffer and signal the main thread
-            for(int i = 0; i < receivedData.Length; i++)
-            {
-                receivedImageData[i*4 + 3] = receivedData[receivedData.Length - i - 1];
-            }
-
-            // Notify the main thread that a new image is ready
-            newImageAvailable = true;  
-#if MEASURE_TIMES
-            timer.Stop();
-            AppendMeasurementToJsonFile(timer.ElapsedMilliseconds, ref measurementCounterR2, filePathR2);
-#endif
+            countChange = false;
         }
+        
     }
 
     // Main thread function to apply the received image to a texture
     private void ApplyReceivedImage()
     {
         texture.LoadRawTextureData(receivedImageData);
-        texture.Apply();
-        Graphics.Blit(texture, renderTexture);
+        texture.Apply(false);
     }
 
     private void LoadConfig()
@@ -288,15 +246,16 @@ public class PhospheneRenderer : MonoBehaviour
 
     private void OnDestroy()
     {
-        // flag to stop background process that receives phosphene images
+        // // flag to stop background process that receives phosphene images
         kappenNu = true;
+        try { shmInThread?.Join(1000); } catch {}
+        var a = accIn; accIn = null;
+        try { a?.Dispose(); } catch {}
+        try { mmfIn?.Dispose(); } catch {}
 
-        // close UDP socket
-        udpClient.Close();
-        UdpClientActive = false;
+        try { pythonProcess?.Kill(); } catch {}
+        try { pythonProcess?.Dispose(); } catch {}
         
-        // create file to tell Python to stop
-        File.WriteAllText(shutdownFilePath, "shutdown");
     }
 
     public bool isPythonActive()
@@ -319,55 +278,54 @@ public class PhospheneRenderer : MonoBehaviour
         return true;
     }
 
-#if MEASURE_TIMES
-    private void AppendMeasurementToJsonFile(long measurement, ref int measurementCounter, string filePath)
+    private unsafe void ReadSharedInLoop()
     {
-        // Check if the file exists and if the measurementCounter is 0
-        if (measurementCounter == 0)
+        try
         {
-            // Create a new file and add the first measurement
-            CreateNewFileAndAddFirstMeasurement(measurement, filePath);
-            measurementCounter = 1;
-        }
-        else
-        {
-            // Append to existing file if the measurementCounter is larger than 0
-            if (measurementCounter < maxMeasurements)
+            ulong lastCounter = 0;
+
+            byte[] dst = bufA;
+
+            long off0 = HeaderSize;
+            long off1 = HeaderSize + (long)shmInDataSize;
+            while (!kappenNu)
             {
-                AppendMeasurement(measurement, filePath);
-                measurementCounter++;
-            }
-            else if(measurementCounter == maxMeasurements)
-            {
-                Debug.Log($"File stored at {filePath} is complete");
+                if (accIn == null) { Thread.Sleep(1); continue; }
+
+                accIn.Read(12, out ulong counter);
+                if (counter == 0 || counter == lastCounter) { Thread.Sleep(1); continue; }
+
+                accIn.Read(10, out ushort active);
+                long bufOffset = (active == 0) ?  off0 : off1;
+                
+                byte* basePtr = null;
+                accIn.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+                try
+                {
+                    // include the view’s PointerOffset
+                    byte* src = basePtr + accIn.PointerOffset + bufOffset;
+                    fixed (byte* pDst = dst)
+                    {
+                        Buffer.MemoryCopy(src, pDst, shmInDataSize, shmInDataSize);
+                        
+                    }
+                }
+                finally
+                {
+                    accIn.SafeMemoryMappedViewHandle.ReleasePointer();
+                }
+                
+                latest = dst;
+                countChange = true;
+                dst = ReferenceEquals(dst, bufA) ? bufB : bufA;
+                lastCounter = counter;
             }
         }
-    }
-
-    private void CreateNewFileAndAddFirstMeasurement(long measurement, string filePath)
-    {
-        // Create a list to hold the measurements
-        List<string> measurements = new List<string> { measurement.ToString() };
-
-        // Write the list of measurements to the JSON file manually
-        string json = "{\"measurements\":[" + "\"" + measurement + "\"" + "]}";
-        File.WriteAllText(filePath, json);
-    }
-
-    private void AppendMeasurement(long measurement, string filePath)
-    {
-        // Read the existing JSON file as text and find where to append the new data
-        string json = File.ReadAllText(filePath);
-
-        // Insert the new measurement into the JSON string manually
-        int insertIndex = json.LastIndexOf(']');
-        if (insertIndex > 0)
+        catch (Exception ex)
         {
-            string newJson = json.Substring(0, insertIndex) + ",\"" + measurement + "\"" + json.Substring(insertIndex);
-            File.WriteAllText(filePath, newJson);
+            Debug.LogError("Shared IN loop error: " + ex.Message);
         }
     }
-#endif
 }
 
 // This class will store some configuration settings

@@ -21,8 +21,8 @@ class SobelDefaultAlgorithm(BaseProcessingAlgorithm):
         frame = data
 
         # Resize and preprocess the frame
-        #frame = cv2.resize(frame, params['run']['resolution'])
-        #frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        frame = cv2.resize(frame, params['run']['resolution'])
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         frame = cv2.GaussianBlur(frame, (3, 3), 0)
 
         # Process the image with the selected filter

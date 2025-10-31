@@ -1,12 +1,7 @@
-//#define MEASURE_TIMES //uncomment to measure times
-
 using UnityEngine;
 using UnityEngine.UI;
 using Varjo;
 using Varjo.XR;
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
 using System.IO;
 using System;
 using System.Threading.Tasks;
@@ -17,6 +12,13 @@ using YamlDotNet.RepresentationModel;
 
 using Debug = UnityEngine.Debug;
 using SysDebug = System.Diagnostics.Debug;
+
+using System.IO.MemoryMappedFiles;
+using System.Numerics;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using UnityEngine.Rendering;
+using Vector3 = UnityEngine.Vector3;
 
 public class FOVSelector : MonoBehaviour
 {
@@ -31,107 +33,102 @@ public class FOVSelector : MonoBehaviour
     private float resolutionPixelsVert = 2720;
     private int cropWidthPixels;                // Width of the cropped region in pixels
     private int cropHeightPixels;               // Height of the cropped region in pixels
-    private float transfact = 0.5f;             // For converting coordinates of the gaze point
+
+    [Header("Gaze mapping (Inspector-tuned)")]
+    public float transfactX = 1f;                    // For converting coordinates of the gaze point
+    public float transfactY = 1f;                    // For converting coordinates of the gaze point
 
     //These variables are needed during the cropping
-    public Vector2 gazeCoord;                   // Coordinates of the gaze point (between 0 and 1)
-    public RenderTexture renderTexture;         // renderTexture for storing the live camera data
-    Color[] blackPixels;                        // Pre-rendered cropped image with black pixels only (Created in Start())
+    private RenderTexture renderTexture;         // renderTexture for storing the live camera data
     private byte[] imageData;                   // Variable to store final data that is being transmitted
+    private int frameWidth;
+    private int frameHeight;
+    
+    // Coordinates of the gaze point in pixels
+    private float gazeCoordX;
+    private float gazeCoordY;
+    
 
-    // Variables for data transmission to the python script
-    private UdpClient udpClient;
-    private const string serverIp = "127.0.0.1";
-    private const int serverPort = 4906;
-    private byte[] frameDelimiter = System.Text.Encoding.ASCII.GetBytes("FRAME_DEL");
-    private byte[] exitCode = System.Text.Encoding.ASCII.GetBytes("EXIT_CODE");
+    // === Shared memory (Unity -> Python) ===
+    private const int HeaderSize = 64;
+    private string inPath = Path.Combine(Path.GetTempPath(), "Phos_Shared_In.bin");
+    private MemoryMappedFile mmfOut;
+    private MemoryMappedViewAccessor accOut;
+
+    // cached header values
+    private ushort shmW, shmH, shmC;
+    private ulong shmDataSize;
+    private ushort shmIndex;
+
 
     //Flags
     private bool sendingActive = false;
-    private bool isParallelProcessing = false;
-
-#if MEASURE_TIMES
-    // Variables for recording computation times
-    private string filePathS1;
-    private string filePathPrep;
-    private int measurementCounterS1 = 0;
-    private int measurementCounterPrep = 0;
-    private const int maxMeasurements = 1000;
-#endif
-
+    private const ushort FLAG_QUIT = 1;
+    // private bool isParallelProcessing = false;
+    
+    
     void Start()
     {
-#if MEASURE_TIMES
-        // Define the file path for storing measurements in the user's Documents folder
-        string documentsPath = System.Environment.GetFolderPath(System.Environment.SpecialFolder.MyDocuments);
-        filePathS1 = Path.Combine(documentsPath, "measurements_s1.json"); 
-        filePathPrep = Path.Combine(documentsPath, "measurements_prep.json"); 
-        Debug.Log($"The timing files will be saved to: {filePathS1} and {filePathPrep}");
-#endif
+        
+        vrCamera.fieldOfView = Camera.main.fieldOfView;
+        Debug.Log(vrCamera.fieldOfView);
 
         // Get the width and height of the original frame
-        int frameWidth = vrCamera.pixelWidth;
-        int frameHeight = vrCamera.pixelHeight;
+        frameWidth = vrCamera.pixelWidth;
+        frameHeight = vrCamera.pixelHeight;
+        Debug.LogFormat($"Camera dimensions: {frameWidth}x{frameHeight}");
+        int channels = 3; // RGB
+
+        // Link camera and texture where the live camera data is applied
+        renderTexture = new RenderTexture(frameWidth, frameHeight, 24);
+        vrCamera.targetTexture = renderTexture;
+        Texture2D captureTexture = new Texture2D(frameWidth, frameHeight, TextureFormat.RGB24, false);
 
         // Determine the resolution of the cropped image to correspond with the correct field of view
         cropWidthPixels = return_cropWidthPixels();
         cropHeightPixels = return_cropHeightPixels();
 
-        // Initialize a black image of size of the cropped image to fill in borders easily 
-        blackPixels = new Color[cropWidthPixels * cropHeightPixels];
-        for (int i = 0; i < blackPixels.Length; i++)
-        {
-            blackPixels[i] = Color.black;
-        }
+        if (cropWidthPixels <= 0) cropWidthPixels = frameWidth;
+        if (cropHeightPixels <= 0) cropHeightPixels = frameHeight;
 
-        // Link camera and texture where the live camera data is applied
-        renderTexture = new RenderTexture(frameWidth, frameHeight, 24);
-        vrCamera.targetTexture = renderTexture;
+        /* ---- Shared Memory Initialization ---- */
+        ulong dataSize = (ulong)(frameWidth * frameHeight * channels);
+        long totalSize = HeaderSize + (long)(dataSize * 2);
+        
+        // Cached values
+        shmDataSize = dataSize;
+        shmIndex = 0;
+
+
+        // Create memory mapping
+        mmfOut = MemoryMappedFile.CreateNew("Phos_Shared_In", totalSize, MemoryMappedFileAccess.ReadWrite);
+        accOut = mmfOut.CreateViewAccessor(0, 0, MemoryMappedFileAccess.ReadWrite);
+
+        // Header
+        accOut.Write(0, 0x50484F53);       // MAGIC "PHOS"
+        accOut.Write(4, (ushort)frameWidth);
+        accOut.Write(6, (ushort)frameHeight);
+        accOut.Write(8, (ushort)channels);
+        accOut.Write(10, (ushort)0);       // active_index
+        accOut.Write(12, (ulong)0);        // frame_counter
+        accOut.Write(20, (ulong)dataSize); // data_size
+        accOut.Write(50, (ushort)0);       // QUIT flag
+        accOut.Flush();
     }
 
-    void Update()
+       void Update()
     { 
-        if(sendingActive && udpClient != null && !isParallelProcessing)
+        if(sendingActive)
         {
-#if MEASURE_TIMES
-            Stopwatch timer = new Stopwatch();
-            timer.Start();
-#endif
+            // Stopwatch timer = new Stopwatch();
+            // timer.Start();
             captureAndPrepareImage(); // This is where the actual cropping happens
-#if MEASURE_TIMES
-            timer.Stop();
-            AppendMeasurementToJsonFile(timer.ElapsedMilliseconds, ref measurementCounterPrep, filePathPrep);
-#endif 
-            isParallelProcessing = true;
-
-            Task.Run(() =>
-            {
-#if MEASURE_TIMES
-                Stopwatch timer = new Stopwatch();
-                timer.Start();
-#endif
-                sendImageData();
-#if MEASURE_TIMES
-                timer.Stop();
-                AppendMeasurementToJsonFile(timer.ElapsedMilliseconds, ref measurementCounterS1, filePathS1);
-#endif
-                isParallelProcessing = false;
-            });
+            // timer.Stop();
+            // Debug.LogFormat($"Time to capture frame: {timer.ElapsedMilliseconds} ms");
             
         }
         else if(phospheneRenderer.isPythonActive() && !sendingActive)
         {
-            // Set up the client UDP connection to the Python server
-            try
-            {
-                udpClient = new UdpClient(serverIp, serverPort);
-                Debug.Log("camera socket (out) working from Unity side");
-            }
-            catch (Exception e)
-            {
-                Debug.LogError("Connection error: " + e.Message);
-            }
-            // Python is running and ready to receive data, so setup sending end of socket 
             sendingActive = true;
         }
     }
@@ -148,159 +145,71 @@ public class FOVSelector : MonoBehaviour
         return (int)(Math.Round(view_angle / fovDegreeVarjoVert * resolutionPixelsVert));
     }
 
+    unsafe void UnsafeCopyToMMF(NativeArray<byte> src, float gazeX, float gazeY)
+    {
+        if (accOut == null){Debug.LogFormat($"accOut is not defined"); return;}
+        if (!src.IsCreated || src.Length == 0 || shmDataSize == 0){Debug.LogFormat($"src is not defined"); return;}
+        
+        // compute target buffer once per frame
+        int next =  shmIndex ^ 1; // TODO: toggle 0/1 without reading the accessor
+        long bufOffset = HeaderSize + (long)shmDataSize * next;
+
+        byte* basePtr = null;
+        accOut.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+        try
+        {
+            byte* dst = basePtr + bufOffset;
+            void* srcPtr = src.GetUnsafeReadOnlyPtr();
+            Buffer.MemoryCopy(srcPtr, dst, shmDataSize, shmDataSize);
+        }
+        finally
+        {
+            accOut.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
+
+        // write gaze + header last
+        if (next == 0){ accOut.Write(28, gazeX); accOut.Write(32, gazeY); }
+        else          { accOut.Write(36, gazeX); accOut.Write(40, gazeY); }
+
+        // increment frame counter and flip active buffer as the very last step
+        ulong fc; accOut.Read(12, out fc);
+        accOut.Write(12, fc + 1);
+        // cachedActiveIdx = (ushort)next;
+        accOut.Write(10, (ushort) next);
+        shmIndex ^= 1;
+    }
     private void captureAndPrepareImage()
     {
-        // Render and capture the frame
         vrCamera.Render();
-        int frameWidth = renderTexture.width;
-        int frameHeight = renderTexture.height;
-
-        // Capture the RenderTexture into a Texture2D
-        Texture2D texture = new Texture2D(frameWidth, frameHeight, TextureFormat.RGB24, false);
-        RenderTexture.active = renderTexture;
-        texture.ReadPixels(new Rect(0, 0, frameWidth, frameHeight), 0, 0);
-        texture.Apply();
-
-        // Calculate gaze-based crop position in pixels
-        Vector3 gazePoint = VarjoEyeTracking.GetGaze().gaze.forward;
-        float xCenter = (gazePoint.x + transfact) * frameWidth;
-        float yCenter = (gazePoint.y + transfact) * frameHeight;
-
-        // Define crop area
-        int leftDownCornerX = Mathf.FloorToInt(xCenter - cropWidthPixels / 2);
-        int leftDownCornerY = Mathf.FloorToInt(yCenter - cropHeightPixels / 2);
-
-        // Initialize a black-filled cropped texture
-        Texture2D croppedTexture = new Texture2D(cropWidthPixels, cropHeightPixels, TextureFormat.RGB24, false);
         
-        // Initialize a black-filled cropped texture
-        croppedTexture.SetPixels(blackPixels);
-
-        // Calculate overlap between crop area and original image
-        int startX = Mathf.Max(0, leftDownCornerX);
-        int startY = Mathf.Max(0, leftDownCornerY);
-        int overlapWidth = Mathf.Clamp(cropWidthPixels, 0, frameWidth - startX);
-        int overlapHeight = Mathf.Clamp(cropHeightPixels, 0, frameHeight - startY);
-
-        // Copy overlapped pixels into cropped texture if any overlap exists
-        if (overlapWidth > 0 && overlapHeight > 0)
-        {
-            Color[] pixels = texture.GetPixels(startX, startY, overlapWidth, overlapHeight);
-            croppedTexture.SetPixels(
-                Mathf.Max(0, -leftDownCornerX),
-                Mathf.Max(0, -leftDownCornerY),
-                overlapWidth,
-                overlapHeight,
-                pixels
-            );
-        }
-        croppedTexture.Apply();
-
-        // Convert cropped texture to grayscale and populate imageData
-        Texture2D grayscaleTexture = new Texture2D(cropWidthPixels, cropHeightPixels, TextureFormat.R8, false);
-        for (int y = 0; y < cropHeightPixels; y++)
-        {
-            for (int x = 0; x < cropWidthPixels; x++)
-            {
-                float grayValue = croppedTexture.GetPixel(x, y).grayscale;
-                grayscaleTexture.SetPixel(x, y, new Color(grayValue, grayValue, grayValue));
-            }
-        }
-        grayscaleTexture.Apply();
-        imageData = grayscaleTexture.GetRawTextureData();
-
-        // Cleanup
-        RenderTexture.active = null;
-        Destroy(texture);
-        Destroy(croppedTexture);
-        Destroy(grayscaleTexture);
-    }
-
-    private void sendImageData()
-    {
-        
-        if (imageData == null)
-        {
-            return;
-        }
-
-        // Send the data in chunks over UDP
-        int CHUNK_SIZE = 1024;
-        for (int i = imageData.Length - CHUNK_SIZE; i >= 0; i -= CHUNK_SIZE)
-        {
-            int chunkSize = Mathf.Min(CHUNK_SIZE, imageData.Length - i);
-            byte[] chunk = new byte[chunkSize];
-            for(int j = 0; j < chunkSize; j++)
-            {
-                chunk[j] = imageData[i + chunkSize - 1 - j];
-            }
-            //Array.Copy(imageData, i, chunk, 0, chunkSize);
-            udpClient.Send(chunk, chunk.Length);
-        }
-
-        // Send frame delimiter
-        udpClient.Send(frameDelimiter, frameDelimiter.Length);
-        
-    }
-
-    public bool is_sending_active()
-    {
-        return sendingActive;
+        AsyncGPUReadback.Request(renderTexture, 0, TextureFormat.RGB24, req => {
+            if (req.hasError) return;
+            var data = req.GetData<byte>();   // NativeArray<byte> with the pixels
+            Vector3 gazePoint = VarjoEyeTracking.GetGaze().gaze.forward;
+            UnsafeCopyToMMF(data, 
+                (gazePoint.x * transfactX + 0.6f) / 1.2f * frameWidth,
+                (-gazePoint.y * transfactY + 0.6f) / 1.2f * frameHeight);            // see section 3
+        });
     }
 
     void OnDestroy()
     {     
-        udpClient.Send(exitCode, exitCode.Length);  
-        udpClient.Close();
-    }
+        try { AsyncGPUReadback.WaitAllRequests(); } catch { }
 
-#if MEASURE_TIMES
-    private void AppendMeasurementToJsonFile(long measurement, ref int measurementCounter, string filePath)
-    {
-        // Check if the file exists and if the measurementCounter is 0
-        if (measurementCounter == 0)
+        ushort flags = 0; accOut?.Read(50, out flags);
+        accOut?.Write(50, (ushort)(flags | FLAG_QUIT));
+        
+        try
         {
-            // Create a new file and add the first measurement
-            CreateNewFileAndAddFirstMeasurement(measurement, filePath);
-            measurementCounter = 1;
-        }
-        else
-        {
-            // Append to existing file if the measurementCounter is larger than 0
-            if (measurementCounter < maxMeasurements)
-            {
-                AppendMeasurement(measurement, filePath);
-                measurementCounter++;
-            }
-            else if(measurementCounter == maxMeasurements)
-            {
-                Debug.Log($"File stored at {filePath} is complete");
-            }
-        }
+            if (vrCamera != null) vrCamera.targetTexture = null;
+            if (renderTexture != null) { renderTexture.Release(); renderTexture = null; }
+        } catch { }
+
+        try { accOut?.Dispose(); } catch { }
+        accOut = null;
+
+        try { mmfOut?.Dispose(); } catch { }
+        mmfOut = null;
     }
 
-    private void CreateNewFileAndAddFirstMeasurement(long measurement, string filePath)
-    {
-        // Create a list to hold the measurements
-        List<string> measurements = new List<string> { measurement.ToString() };
-
-        // Write the list of measurements to the JSON file manually
-        string json = "{\"measurements\":[" + "\"" + measurement + "\"" + "]}";
-        File.WriteAllText(filePath, json);
-    }
-
-    private void AppendMeasurement(long measurement, string filePath)
-    {
-        // Read the existing JSON file as text and find where to append the new data
-        string json = File.ReadAllText(filePath);
-
-        // Insert the new measurement into the JSON string manually
-        int insertIndex = json.LastIndexOf(']');
-        if (insertIndex > 0)
-        {
-            string newJson = json.Substring(0, insertIndex) + ",\"" + measurement + "\"" + json.Substring(insertIndex);
-            File.WriteAllText(filePath, newJson);
-        }
-    }
-#endif
 }

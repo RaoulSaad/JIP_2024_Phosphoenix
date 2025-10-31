@@ -1,6 +1,6 @@
 {
     "baseCondaPath": "",
-    "condaEnvPath": "Phoshphoenix_env",
+    "condaEnvPath": "Phosphoenix",
     "pythonScript": "PhospheneGeneration.py",
     "operatingSystem": "Windows"
 }

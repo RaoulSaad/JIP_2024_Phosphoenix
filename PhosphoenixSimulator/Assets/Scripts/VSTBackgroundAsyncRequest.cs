@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.IO;
 using Varjo.XR;
 
 using UnityEngine;
@@ -70,6 +71,7 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
             cameraSubsystem.DisableColorStream();
             cameraSubsystem.Stop();
             cameraSubsystem = null;
+            Debug.Log("Camera subsystem stopped!");
         }
     }
 
@@ -119,14 +121,14 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
 
         // Image data is ready
 
-            var array = request.GetData<byte>();
-            var dimensions = request.conversionParams.outputDimensions;
+        var array = request.GetData<byte>();
+        var dimensions = request.conversionParams.outputDimensions;
 
-            VarjoCameraSubsystem.Channel = VarjoStreamChannel.Left;
-            SetImage(dimensions, array, 0, CPUImageSizeBytesFor1Channel);
+        VarjoCameraSubsystem.Channel = VarjoStreamChannel.Left;
+        SetImage(dimensions, array, 0, CPUImageSizeBytesFor1Channel);
 
-            VarjoCameraSubsystem.Channel = VarjoStreamChannel.Right;
-            SetImage(dimensions, array, 1, CPUImageSizeBytesFor1Channel);
+        VarjoCameraSubsystem.Channel = VarjoStreamChannel.Right;
+        SetImage(dimensions, array, 1, CPUImageSizeBytesFor1Channel);
 
         // Need to dispose the request to delete resources associated
         // with the request, including the raw data.
@@ -138,7 +140,7 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
     {
         int i = (int)VarjoCameraSubsystem.Channel;
 
-        if (distortedTextures[i] == null || distortedTextures[i].format != targetFormat)
+        if (distortedTextures[i] is null || distortedTextures[i].format != targetFormat)
         {
             distortedTextures[i] = new Texture2D(dimensions.x, dimensions.y, targetFormat, false);
             distortedTextures[i].name = i == 0 ? "Left distorted camera image" : "Right distorted camera image";
@@ -161,11 +163,29 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
         {
             if (VarjoCameraSubsystem.Channel == VarjoStreamChannel.Right)
             {
+                // Texture2D texture = new Texture2D(dimensions.x, dimensions.y, targetFormat, false);
+                // RenderTexture.active = undistortedTextures[i];
+                //
+                // texture.ReadPixels(new Rect(0, 0, dimensions.x, dimensions.y), 0, 0);
+                // texture.Apply();
+                
+                // Save Texture2D to file for debugging
+                // File.WriteAllBytes("vrCameraRight.png", texture.EncodeToPNG());
+                
                 skyMaterial.SetTexture("_RightTex", undistortedTextures[i]);
                 skyMaterial.SetMatrix("_RightProjection", Camera.main.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right));
             }
             else
             {
+                // Texture2D texture = new Texture2D(dimensions.x, dimensions.y, targetFormat, false);
+                // RenderTexture.active = undistortedTextures[i];
+                //
+                // texture.ReadPixels(new Rect(0, 0, dimensions.x, dimensions.y), 0, 0);
+                // texture.Apply();
+                
+                // Save Texture2D to file for debugging
+                // File.WriteAllBytes("vrCameraLeft.png", texture.EncodeToPNG());
+                
                 skyMaterial.SetTexture("_LeftTex", undistortedTextures[i]);
                 skyMaterial.SetMatrix("_LeftProjection", Camera.main.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left));
             }

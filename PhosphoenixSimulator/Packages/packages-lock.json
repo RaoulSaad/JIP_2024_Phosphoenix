@@ -1,13 +1,13 @@
 {
   "dependencies": {
     "ca.tim-cstj.export-project-to-zip": {
-      "version": "file:C:/Users/XR Zone/Downloads/UnityExportToZip-main",
+      "version": "file:C:/Users/XR-Zone/Downloads/UnityExportToZip-main/UnityExportToZip-main",
       "depth": 0,
       "source": "local",
       "dependencies": {}
     },
     "com.github-glitchenzo.nugetforunity": {
-      "version": "file:C:/Users/XR Zone/Downloads/NuGetForUnity-master/NuGetForUnity-master/src/NuGetForUnity",
+      "version": "file:C:/Users/XR-Zone/Downloads/NuGetForUnity-master/NuGetForUnity-master/src/NuGetForUnity",
       "depth": 0,
       "source": "local",
       "dependencies": {}
@@ -222,7 +222,7 @@
       "url": "https://packages.unity.com"
     },
     "com.varjo.xr": {
-      "version": "file:C:/Users/XR Zone/Downloads/VarjoUnityXRPlugin-master/VarjoUnityXRPlugin-master",
+      "version": "file:C:/Users/XR-Zone/Downloads/VarjoUnityXRPlugin-master/VarjoUnityXRPlugin-master",
       "depth": 0,
       "source": "local",
       "dependencies": {
