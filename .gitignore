@@ -84,3 +84,6 @@ crashlytics-build.properties
 
 # files to ignore
 /Setting_up_Python.pdf
+
+# The Pycache directories
+__pycache__/

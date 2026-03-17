@@ -30,6 +30,18 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
 
     private TextureFormat targetFormat;
 
+    // --- Exposed for FOVSelector ---
+    /// <summary>
+    /// The undistorted left-eye camera RenderTexture.
+    /// FOVSelector reads from this to send frames to Python.
+    /// </summary>
+    public RenderTexture LeftEyeUndistorted => undistortedTextures[0];
+    
+    /// <summary>
+    /// Incremented every time a new undistorted frame pair is ready.
+    /// </summary>
+    public int FrameCounter { get; private set; } = 0;
+
     private static XRLoader GetActiveLoader()
     {
         if (XRGeneralSettings.Instance != null && XRGeneralSettings.Instance.Manager != null)
@@ -104,22 +116,15 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
         var request = image.ConvertAsync(conversionParams);
         var CPUImageSizeBytesFor1Channel = image.GetConvertedDataSize(conversionParams.outputDimensions, targetFormat);
 
-        // Wait for the conversion to complete.
         while (!request.status.IsDone())
             yield return null;
 
-        // Check status to see if the conversion completed successfully.
         if (request.status != XRCpuImage.AsyncConversionStatus.Ready)
         {
-            // Something went wrong.
             Debug.LogErrorFormat("ConvertAsync failed with status {0}", request.status);
-
-            // Dispose even if there is an error.
             request.Dispose();
             yield break;
         }
-
-        // Image data is ready
 
         var array = request.GetData<byte>();
         var dimensions = request.conversionParams.outputDimensions;
@@ -130,8 +135,9 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
         VarjoCameraSubsystem.Channel = VarjoStreamChannel.Right;
         SetImage(dimensions, array, 1, CPUImageSizeBytesFor1Channel);
 
-        // Need to dispose the request to delete resources associated
-        // with the request, including the raw data.
+        // Signal that a new frame is available
+        FrameCounter++;
+
         request.Dispose();
         image.Dispose();
     }
@@ -163,29 +169,11 @@ public class VSTBackgroundAsyncRequest : MonoBehaviour
         {
             if (VarjoCameraSubsystem.Channel == VarjoStreamChannel.Right)
             {
-                // Texture2D texture = new Texture2D(dimensions.x, dimensions.y, targetFormat, false);
-                // RenderTexture.active = undistortedTextures[i];
-                //
-                // texture.ReadPixels(new Rect(0, 0, dimensions.x, dimensions.y), 0, 0);
-                // texture.Apply();
-                
-                // Save Texture2D to file for debugging
-                // File.WriteAllBytes("vrCameraRight.png", texture.EncodeToPNG());
-                
                 skyMaterial.SetTexture("_RightTex", undistortedTextures[i]);
                 skyMaterial.SetMatrix("_RightProjection", Camera.main.GetStereoProjectionMatrix(Camera.StereoscopicEye.Right));
             }
             else
             {
-                // Texture2D texture = new Texture2D(dimensions.x, dimensions.y, targetFormat, false);
-                // RenderTexture.active = undistortedTextures[i];
-                //
-                // texture.ReadPixels(new Rect(0, 0, dimensions.x, dimensions.y), 0, 0);
-                // texture.Apply();
-                
-                // Save Texture2D to file for debugging
-                // File.WriteAllBytes("vrCameraLeft.png", texture.EncodeToPNG());
-                
                 skyMaterial.SetTexture("_LeftTex", undistortedTextures[i]);
                 skyMaterial.SetMatrix("_LeftProjection", Camera.main.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left));
             }

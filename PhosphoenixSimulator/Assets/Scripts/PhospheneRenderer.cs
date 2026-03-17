@@ -14,6 +14,7 @@ using Debug = UnityEngine.Debug;
 using SysDebug = System.Diagnostics.Debug;
 
 using System.IO.MemoryMappedFiles;
+using Unity.Mathematics;
 using UnityEngine.UI;
 
 public class PhospheneRenderer : MonoBehaviour
@@ -25,6 +26,15 @@ public class PhospheneRenderer : MonoBehaviour
     private int cropWidthPixels;
     private int cropHeightPixels;
 
+    [Header("UDP (Python -> Unity)")]
+    public int receivePort = 5001;
+    private UdpClient receiveClient;
+    private Thread receiveThread;
+    private volatile bool running;
+
+    private Dictionary<int, byte[][]> phosChunks = new Dictionary<int, byte[][]>();
+    private byte[] latestFrame;
+    private volatile bool hasFrame;
 
     // === Shared memory (Python -> Unity) ===
     private const int HeaderSize = 64;
@@ -57,6 +67,9 @@ public class PhospheneRenderer : MonoBehaviour
     private bool pythonActive = false;
     private bool kappenNu = false;
 
+    private Socket receiveSocket;
+    
+    private Stopwatch recvStopwatch = new Stopwatch();
     
     void Start()
     {
@@ -83,87 +96,122 @@ public class PhospheneRenderer : MonoBehaviour
         // receivedImageData = new byte[cropWidthPixels * cropHeightPixels]; //correct resolulu
         rawImage.texture = texture;
         
-        ulong dataSize = (ulong)(cropWidthPixels * cropHeightPixels);
-        long totalSize = HeaderSize + (long)(dataSize * 2);
+        // receiveClient = new UdpClient(new IPEndPoint(IPAddress.Parse("0.0.0.0"), receivePort));
+        // receiveClient.Client.ReceiveBufferSize = 2 * 1024 * 1024;
+        // receiveClient.Client.ReceiveTimeout = 1000;
+        // running = true;
+        // receiveThread = new Thread(ReceiveLoop) { IsBackground = true };
+        // receiveThread.Start();
+        receiveSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        receiveSocket.ReceiveBufferSize = 2 * 1024 * 1024;
+        receiveSocket.ReceiveTimeout = 1000;
+        receiveSocket.Bind(new IPEndPoint(IPAddress.Parse("169.254.94.166"), receivePort));
+    
+        running = true;
+        receiveThread = new Thread(ReceiveLoop) { IsBackground = true };
+        receiveThread.Start();
 
-        mmfIn = MemoryMappedFile.CreateNew("Phos_Shared_Out", totalSize, MemoryMappedFileAccess.ReadWrite);
-        accIn = mmfIn.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        pythonActive = true;
+        recvStopwatch.Start();
         
-        // Frame reading variables
-        shmInDataSize = dataSize;
-        bufA = new byte[(int)shmInDataSize];
-        bufB = new byte[(int)shmInDataSize];
-        receivedImageData = bufA;
+        int viewAngle = (int)fovSelector.GetViewAngle();
+            
+        int frameWidth = (int)fovSelector.getFrameWidth();
+        int frameHeight = (int)fovSelector.getFrameHeight();
         
+        int ppdX = (int)math.floor(frameWidth/ fovSelector.GetfovDegreeVarjoHori());
+        int ppdY = (int)math.floor(frameHeight/fovSelector.GetfovDegreeVarjoVert());
         
-        RunPythonScript();
-        // Thread.Sleep(6000);
-
-        try
-        {
-            // 1) Wait until MAGIC appears (Python writes it when ready)
-            int tries = 0;
-            int magic = 0;
-            do
-            {
-                accIn.Read(0, out magic);
-                if (magic == Magic) break;
-                Thread.Sleep(5);
-                tries++;
-            } while (tries < 2000);
-
-            if (magic != Magic)
-            {
-                Debug.LogWarning("Phos IN header MAGIC not set by Python (timeout). Will keep waiting in loop.");
-            }
-
-            // 2) Read header fields (width, height, channels, data_size)
-            accIn.Read(4, out ushort w);
-            accIn.Read(6, out ushort h);
-            accIn.Read(8, out ushort ch);
-            accIn.Read(20, out ulong ds);
-
-            if (w > 0 && h > 0 && ch == 1 && ds == (ulong)(w * h * 1))
-            {
-                cropWidthPixels  = w;
-                cropHeightPixels = h;
-
-                shmInDataSize = ds;
-
-                // 3) Start background thread that polls the header and copies the active buffer
-                shmInThread = new Thread(ReadSharedInLoop) { IsBackground = true };
-                shmInThread.Start();
-
-                Debug.Log($"Shared memory IN ready (Python->Unity). w={w} h={h} ch={ch} bytes={ds}");
-            }
-            else
-            {
-                Debug.LogWarning($"Phos IN header unexpected. w={w} h={h} ch={ch} ds={ds}");
-            }
-
-            // Signal to the sender (FOVSelector) that Python transport is up
-            pythonActive = true;
-        }
-        catch (Exception e)
-        {
-            Debug.LogError("Shared memory IN init error: " + e.Message);
-        }
+        Debug.LogFormat($"[UNITY] Width: {frameWidth} Height: {frameHeight} ppd X: {ppdX} ppd Y: {ppdY} Angle: {viewAngle}");
+        Debug.LogFormat($"[UNITY] Crop shape: {cropWidthPixels} * {cropHeightPixels}");
+        
 
     }
     void Update()
     {
         
-        if (countChange)
+        if (hasFrame && latestFrame != null && latestFrame.Length == cropWidthPixels * cropHeightPixels)
         {
-            var frame = latest;
-            if (!ReferenceEquals(frame, null) && frame.Length == receivedImageData.Length)
-            {
-                receivedImageData = frame;
-                ApplyReceivedImage();
-            }
-            countChange = false;
+            texture.LoadRawTextureData(latestFrame);
+            texture.Apply(false);
+            hasFrame = false;
+            recvStopwatch.Stop();
+            Debug.Log("[UNITY] Recv time: " + recvStopwatch.ElapsedMilliseconds + "ms");
+            recvStopwatch.Restart();
         }
+
         
+    }
+    
+    void ReceiveLoop()
+    {
+        byte[] buffer = new byte[65535];
+        
+        Dictionary<int, (byte[] frame, int received, int total, int chunkSize)> frames = new();
+        
+        while (running)
+        {
+            int len;
+            try { len = receiveSocket.Receive(buffer); }
+            catch (SocketException ex)
+            {
+                if (ex.SocketErrorCode == SocketError.TimedOut) continue;
+                Debug.LogError($"[UNITY] Socket error: {ex.SocketErrorCode}");
+                continue;
+            }
+            catch { continue; }
+            if (len < 13 || buffer[0] != 0xFF) continue;
+
+            int frameId = BitConverter.ToInt32(buffer, 1);
+            int idx = BitConverter.ToInt32(buffer, 5);
+            int total = BitConverter.ToInt32(buffer, 9);
+            int payloadLen = len - 13;
+
+            if (!frames.TryGetValue(frameId, out var entry))
+            {
+                // First chunk: allocate the full frame buffer immediately
+                // Total size = (total-1) * payloadLen + last chunk (may be smaller)
+                // We allocate max possible, trim if needed
+                entry = (new byte[total * payloadLen], 0, total, payloadLen);
+                frames[frameId] = entry;
+            }
+
+            // Copy directly into final position — no intermediate per-chunk arrays
+            int dstOffset = idx * entry.chunkSize;
+            Buffer.BlockCopy(buffer, 13, entry.frame, dstOffset, payloadLen);
+            entry.received++;
+            frames[frameId] = entry;
+
+            if (entry.received < entry.total) continue;
+            
+            // Trim if last chunk was smaller
+            int actualSize = (total - 1) * entry.chunkSize + payloadLen;
+            if (actualSize != entry.frame.Length)
+            {
+                var trimmed = new byte[actualSize];
+                Buffer.BlockCopy(entry.frame, 0, trimmed, 0, actualSize);
+                entry.frame = trimmed;
+            }
+
+            frames.Remove(frameId);
+
+            if (frames.Count > 5)
+            {
+                int oldest = int.MaxValue;
+                foreach (var k in frames.Keys) if (k < oldest) oldest = k;
+                frames.Remove(oldest);
+            }
+
+            latestFrame = entry.frame;
+            hasFrame = true;
+        }
+    }
+
+    static byte[] SubArray(byte[] src, int offset, int count)
+    {
+        var dst = new byte[count];
+        Buffer.BlockCopy(src, offset, dst, 0, count);
+        return dst;
     }
 
     // Main thread function to apply the received image to a texture
@@ -209,6 +257,7 @@ public class PhospheneRenderer : MonoBehaviour
             string condaActivate = "conda activate " + config.condaEnvPath;
             processInfo.FileName = "cmd.exe";
             processInfo.Arguments = $"/C \"{condaActivate} && python -u \"{scriptPath}\" \"{shutdownFilePath}\" \"{pythonDirPath}\" {cropWidthPixels} {cropHeightPixels}\"";
+            Debug.LogFormat("Script Path: {0}\npythonDirPath: {1}\n, cropWidthPixels: {2}\n, cropHeightPixels: {3}\n", scriptPath, pythonDirPath, cropWidthPixels, cropHeightPixels);
         }
         else
         {
@@ -247,14 +296,18 @@ public class PhospheneRenderer : MonoBehaviour
     private void OnDestroy()
     {
         // // flag to stop background process that receives phosphene images
-        kappenNu = true;
-        try { shmInThread?.Join(1000); } catch {}
-        var a = accIn; accIn = null;
-        try { a?.Dispose(); } catch {}
-        try { mmfIn?.Dispose(); } catch {}
-
-        try { pythonProcess?.Kill(); } catch {}
-        try { pythonProcess?.Dispose(); } catch {}
+        // kappenNu = true;
+        // try { shmInThread?.Join(1000); } catch {}
+        // var a = accIn; accIn = null;
+        // try { a?.Dispose(); } catch {}
+        // try { mmfIn?.Dispose(); } catch {}
+        //
+        // try { pythonProcess?.Kill(); } catch {}
+        // try { pythonProcess?.Dispose(); } catch {}
+        running = false;
+        try { receiveThread?.Join(500); } catch {}
+        // try { receiveClient?.Close(); } catch {}
+        try { receiveSocket?.Close(); } catch {}
         
     }
 

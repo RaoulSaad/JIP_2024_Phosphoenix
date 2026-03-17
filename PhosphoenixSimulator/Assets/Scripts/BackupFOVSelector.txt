@@ -1,0 +1,341 @@
+﻿using UnityEngine;
+using UnityEngine.UI;
+using Varjo;
+using Varjo.XR;
+using System.IO;
+using System;
+using System.Threading.Tasks;
+using System.Diagnostics;
+using System.Collections.Generic;
+using YamlDotNet.Serialization;
+using YamlDotNet.RepresentationModel;
+
+using Debug = UnityEngine.Debug;
+using SysDebug = System.Diagnostics.Debug;
+
+using System.IO.MemoryMappedFiles;
+using System.Net.Sockets;
+using System.Numerics;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using UnityEngine.Rendering;
+using Vector3 = UnityEngine.Vector3;
+
+public class FOVSelector : MonoBehaviour
+{
+    // REMOVED FOR TESTING
+    // public Camera vrCamera;                     // Reference to the Camera
+    public PhospheneRenderer phospheneRenderer; // To communicate with the scripts rendering the phosphenes
+
+    // These (constant) variables are needed for cropping
+    private float view_angle = 16;
+    private float fovDegreeVarjoHori = 115;
+    private float fovDegreeVarjoVert = 90;
+    private float resolutionPixelsHori = 2880;
+    private float resolutionPixelsVert = 2720;
+    private int cropWidthPixels;                // Width of the cropped region in pixels
+    private int cropHeightPixels;               // Height of the cropped region in pixels
+
+    [Header("UDP (Unity -> Python)")]
+    public string pythonIP = "127.0.0.1";
+    public int pythonPort = 5000;
+    public int jpegQuality = 75;
+    public int chunkSize = 8000;
+
+    private UdpClient sendClient;
+    private const byte FRAME_START = 0xFF;
+    private int frameId = 0;
+
+    [Header("Gaze mapping (Inspector-tuned)")]
+    public float transfactX = 1f;                    // For converting coordinates of the gaze point
+    public float transfactY = 1f;                    // For converting coordinates of the gaze point
+
+    //These variables are needed during the cropping
+    private RenderTexture renderTexture;         // renderTexture for storing the live camera data
+    private byte[] imageData;                   // Variable to store final data that is being transmitted
+    private int frameWidth;
+    private int frameHeight;
+    
+    // Coordinates of the gaze point in pixels
+    private float gazeCoordX;
+    private float gazeCoordY;
+    
+
+    // === Shared memory (Unity -> Python) ===
+    private const int HeaderSize = 64;
+    private string inPath = Path.Combine(Path.GetTempPath(), "Phos_Shared_In.bin");
+    private MemoryMappedFile mmfOut;
+    private MemoryMappedViewAccessor accOut;
+
+    // cached header values
+    private ushort shmW, shmH, shmC;
+    private ulong shmDataSize;
+    private ushort shmIndex;
+
+
+    //Flags
+    private bool sendingActive = false;
+    private const ushort FLAG_QUIT = 1;
+    // private bool isParallelProcessing = false;
+    
+    
+    void Start()
+    {
+        // REMOVED FOR TESTING
+        // vrCamera.fieldOfView = Camera.main.fieldOfView;
+        // Debug.Log(vrCamera.fieldOfView);
+        //
+        // // Get the width and height of the original frame
+        // frameWidth = vrCamera.pixelWidth;
+        // frameHeight = vrCamera.pixelHeight;
+        Debug.LogFormat($"Camera dimensions: {frameWidth}x{frameHeight}");
+        // int channels = 3; // RGB
+
+        // ADDED FOR TESTING
+        Camera mainCam = Camera.main;
+        frameWidth = mainCam.pixelWidth;
+        frameHeight = mainCam.pixelHeight;
+
+        // renderTexture = new RenderTexture(frameWidth, frameHeight, 0);
+        
+        // Link camera and texture where the live camera data is applied
+        renderTexture = new RenderTexture(frameWidth, frameHeight, 24);
+        // REMOVED FOR TESTING
+        // vrCamera.targetTexture = renderTexture;
+        // Texture2D captureTexture = new Texture2D(frameWidth, frameHeight, TextureFormat.RGB24, false);
+        
+        // ADDED FOR TESTING
+        var cmd = new CommandBuffer { name = "CaptureForPython" };
+        cmd.Blit(BuiltinRenderTextureType.CameraTarget, renderTexture);
+        mainCam.AddCommandBuffer(CameraEvent.AfterEverything, cmd);
+        
+        // Determine the resolution of the cropped image to correspond with the correct field of view
+        cropWidthPixels = return_cropWidthPixels();
+        cropHeightPixels = return_cropHeightPixels();
+
+        if (cropWidthPixels <= 0) cropWidthPixels = frameWidth;
+        if (cropHeightPixels <= 0) cropHeightPixels = frameHeight;
+
+        /* ---- UDP Socket Initialization ---- */
+        sendClient = new UdpClient();
+        sendClient.Client.SendBufferSize = 2 * 1024 * 1024;
+
+        /* ---- Shared Memory Initialization ---- */
+        // ulong dataSize = (ulong)(frameWidth * frameHeight * channels);
+        // long totalSize = HeaderSize + (long)(dataSize * 2);
+        //
+        // // Cached values
+        // shmDataSize = dataSize;
+        // shmIndex = 0;
+        //
+        //
+        // // Create memory mapping
+        // mmfOut = MemoryMappedFile.CreateNew("Phos_Shared_In", totalSize, MemoryMappedFileAccess.ReadWrite);
+        // accOut = mmfOut.CreateViewAccessor(0, 0, MemoryMappedFileAccess.ReadWrite);
+        //
+        // // Header
+        // accOut.Write(0, 0x50484F53);       // MAGIC "PHOS"
+        // accOut.Write(4, (ushort)frameWidth);
+        // accOut.Write(6, (ushort)frameHeight);
+        // accOut.Write(8, (ushort)channels);
+        // accOut.Write(10, (ushort)0);       // active_index
+        // accOut.Write(12, (ulong)0);        // frame_counter
+        // accOut.Write(20, (ulong)dataSize); // data_size
+        // accOut.Write(50, (ushort)0);       // QUIT flag
+        // accOut.Flush();
+    }
+
+       void Update()
+    { 
+        if(sendingActive)
+        {
+            Stopwatch timer = new Stopwatch();
+            timer.Start();
+            captureAndPrepareImage(); // This is where the actual cropping happens
+            timer.Stop();
+            // Debug.LogFormat($"[UNITY] Time to capture & send frame: {timer.ElapsedMilliseconds} ms");
+            
+        }
+        else if(phospheneRenderer.isPythonActive() && !sendingActive)
+        {
+            sendingActive = true;
+        }
+    }
+
+    public int return_cropWidthPixels()
+    {
+        // The width of the cropped image in pixels corresponding to predefined vof assuming no camera distortion
+        return (int)(Math.Round(view_angle / fovDegreeVarjoHori * resolutionPixelsHori));
+    }
+
+    public int return_cropHeightPixels()
+    {
+        // The height of the cropped image in pixels corresponding to predefined vof assuming no camera distortion
+        return (int)(Math.Round(view_angle / fovDegreeVarjoVert * resolutionPixelsVert));
+    }
+    
+    void SendFrameInChunks(byte[] jpegData, float gazeX, float gazeY)
+    {
+        int id = frameId++;
+        int totalChunks = Mathf.CeilToInt((float)jpegData.Length / chunkSize);
+
+        for (int i = 0; i < totalChunks; i++)
+        {
+            int offset = i * chunkSize;
+            int sz = Mathf.Min(chunkSize, jpegData.Length - offset);
+
+            // 1 + 4 + 4 + 4 + 4 + 4 = 21 bytes header
+            byte[] packet = new byte[21 + sz];
+            packet[0] = FRAME_START;
+
+            BitConverter.GetBytes(id).CopyTo(packet, 1);
+            BitConverter.GetBytes(i).CopyTo(packet, 5);
+            BitConverter.GetBytes(totalChunks).CopyTo(packet, 9);
+
+            BitConverter.GetBytes(gazeX).CopyTo(packet, 13);
+            BitConverter.GetBytes(gazeY).CopyTo(packet, 17);
+
+            Buffer.BlockCopy(jpegData, offset, packet, 21, sz);
+
+            sendClient.Send(packet, packet.Length, pythonIP, pythonPort);
+        }
+    }
+
+
+    unsafe void UnsafeCopyToMMF(NativeArray<byte> src, float gazeX, float gazeY)
+    {
+        if (accOut == null){Debug.LogFormat($"accOut is not defined"); return;}
+        if (!src.IsCreated || src.Length == 0 || shmDataSize == 0){Debug.LogFormat($"src is not defined"); return;}
+        
+        // compute target buffer once per frame
+        int next =  shmIndex ^ 1; // TODO: toggle 0/1 without reading the accessor
+        long bufOffset = HeaderSize + (long)shmDataSize * next;
+
+        byte* basePtr = null;
+        accOut.SafeMemoryMappedViewHandle.AcquirePointer(ref basePtr);
+        try
+        {
+            byte* dst = basePtr + bufOffset;
+            void* srcPtr = src.GetUnsafeReadOnlyPtr();
+            Buffer.MemoryCopy(srcPtr, dst, shmDataSize, shmDataSize);
+        }
+        finally
+        {
+            accOut.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
+
+        // write gaze + header last
+        if (next == 0){ accOut.Write(28, gazeX); accOut.Write(32, gazeY); }
+        else          { accOut.Write(36, gazeX); accOut.Write(40, gazeY); }
+
+        // increment frame counter and flip active buffer as the very last step
+        ulong fc; accOut.Read(12, out fc);
+        accOut.Write(12, fc + 1);
+        // cachedActiveIdx = (ushort)next;
+        accOut.Write(10, (ushort) next);
+        shmIndex ^= 1;
+    }
+    private void captureAndPrepareImage()
+    {
+        // vrCamera.Render();
+        
+        AsyncGPUReadback.Request(renderTexture, 0, TextureFormat.RGB24, req =>
+        {
+            if (req.hasError) return;
+
+            // Reuse a Texture2D to avoid allocations if you want; for now keep simple:
+            var tmp = new Texture2D(frameWidth, frameHeight, TextureFormat.RGB24, false);
+            tmp.LoadRawTextureData(req.GetData<byte>());
+            tmp.Apply(false);
+
+            byte[] jpeg = tmp.EncodeToJPG(jpegQuality);
+            Destroy(tmp);
+
+            Vector3 gazePoint = VarjoEyeTracking.GetGaze().gaze.forward;
+            float gx = (gazePoint.x * transfactX + 0.6f) / 1.2f * frameWidth;
+            float gy = (-gazePoint.y * transfactY + 0.6f) / 1.2f * frameHeight;
+
+            SendFrameInChunks(jpeg, gazePoint.x, gazePoint.y);
+        });
+
+        // AsyncGPUReadback.Request(renderTexture, 0, TextureFormat.RGB24, req => {
+        //     if (req.hasError) return;
+        //     var data = req.GetData<byte>();   // NativeArray<byte> with the pixels
+        //     Vector3 gazePoint = VarjoEyeTracking.GetGaze().gaze.forward;
+        //     UnsafeCopyToMMF(data, 
+        //         (gazePoint.x * transfactX + 0.6f) / 1.2f * frameWidth,
+        //         (-gazePoint.y * transfactY + 0.6f) / 1.2f * frameHeight);            // see section 3
+        // });
+    }
+
+    void SendShutdown()
+    {
+        if (sendClient == null) return;
+
+        byte[] pkt = new byte[] { 0xFE }; // SHUTDOWN opcode
+        try
+        {
+            sendClient.Send(pkt, pkt.Length, pythonIP, pythonPort);
+        }
+        catch { }
+    }
+    
+    public float GetfovDegreeVarjoHori()
+    {
+        return fovDegreeVarjoHori;
+    }
+    
+    public float GetfovDegreeVarjoVert()
+    {
+        return fovDegreeVarjoVert;
+    }
+
+    public float GetViewAngle()
+    {
+        return view_angle;
+    }
+
+    public float GetResolutionPixelsHori()
+    {
+        return resolutionPixelsHori;
+    }
+    
+    public float GetResolutionPixelsVert()
+    {
+        return resolutionPixelsVert;
+    }
+
+    public float getFrameWidth()
+    {
+        return frameWidth;
+    }
+    public float getFrameHeight()
+    {
+        return frameHeight;
+    }
+    
+    void OnDestroy()
+    {     
+        try { AsyncGPUReadback.WaitAllRequests(); } catch { }
+
+        SendShutdown();
+        try { sendClient?.Close(); } catch {}
+
+        /* --- Shared Memory Handling --- */
+        // ushort flags = 0; accOut?.Read(50, out flags);
+        // accOut?.Write(50, (ushort)(flags | FLAG_QUIT));
+        //
+        // try
+        // {
+        //     if (vrCamera != null) vrCamera.targetTexture = null;
+        //     if (renderTexture != null) { renderTexture.Release(); renderTexture = null; }
+        // } catch { }
+        //
+        // try { accOut?.Dispose(); } catch { }
+        // accOut = null;
+        //
+        // try { mmfOut?.Dispose(); } catch { }
+        // mmfOut = null;
+    }
+
+}

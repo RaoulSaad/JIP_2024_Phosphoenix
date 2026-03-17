@@ -9,5 +9,10 @@ public class StartMR : MonoBehaviour
     {
         VarjoMixedReality.StartRender();
     }
+    void OnDestroy()
+    {
+        VarjoMixedReality.StopRender();
+        Debug.Log("[VarjoVSTSetup] Video see-through rendering stopped.");
+    }
     
 }

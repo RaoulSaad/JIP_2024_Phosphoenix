@@ -661,6 +661,10 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   vrCamera: {fileID: 1418488316}
   phospheneRenderer: {fileID: 2014964225}
+  pythonIP: 169.254.88.156
+  pythonPort: 5000
+  jpegQuality: 75
+  chunkSize: 8000
   transfactX: 0.65
   transfactY: 0.65
 --- !u!1 &1841610864
@@ -698,7 +702,7 @@ RectTransform:
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}
   m_AnchoredPosition: {x: 0, y: 0}
-  m_SizeDelta: {x: 4400, y: 2475}
+  m_SizeDelta: {x: 3300, y: 1856.25}
   m_Pivot: {x: 0.5, y: 0.5}
 --- !u!114 &1841610866
 MonoBehaviour:
@@ -780,6 +784,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   fovSelector: {fileID: 1418488318}
+  receivePort: 5001
   renderTexture: {fileID: 8400000, guid: 82d74ce7fd9f12f42928df6be8b86bd0, type: 2}
   rawImage: {fileID: 1841610866}
 --- !u!1660057539 &9223372036854775807
